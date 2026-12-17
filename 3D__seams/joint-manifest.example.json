@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "joints": [
+    {
+      "id": "Beam-to-column",
+      "a": "Beam",
+      "b": "Column",
+      "gap_tolerance_mm": 0.5,
+      "max_overlap_mm": 2,
+      "probes": [
+        {
+          "origin_m": [
+            -2,
+            -0.2,
+            0
+          ],
+          "direction": [
+            1,
+            0,
+            0
+          ],
+          "span_m": 4
+        },
+        {
+          "origin_m": [
+            -2,
+            0,
+            0
+          ],
+          "direction": [
+            1,
+            0,
+            0
+          ],
+          "span_m": 4
+        },
+        {
+          "origin_m": [
+            -2,
+            0.2,
+            0
+          ],
+          "direction": [
+            1,
+            0,
+            0
+          ],
+          "span_m": 4
+        }
+      ]
+    }
+  ]
+}
