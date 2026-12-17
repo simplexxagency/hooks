@@ -1,0 +1,10 @@
+{
+    "version":  1,
+    "hooks":  {
+                  "sessionStart":  [
+                                       {
+                                           "command":  "cmd.exe /d /c call hooks\\3D__quality\\3d-model-quality.cmd"
+                                       }
+                                   ]
+              }
+}
