@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node hooks/button-alignment/button-alignment.mjs --hook",
+            "timeout": 60,
+            "statusMessage": "Checking vertical alignment of buttons"
+          }
+        ]
+      }
+    ]
+  }
+}
