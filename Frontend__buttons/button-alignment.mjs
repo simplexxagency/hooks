@@ -1,9 +1,9 @@
-import {spawn} from 'node:child_process';
+import {execFile,spawn} from 'node:child_process';
 import {mkdtemp, readFile, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {existsSync} from 'node:fs';
-import {once} from 'node:events';
+import {promisify} from 'node:util';
 const env=process.env, hook=process.argv.includes('--hook');
 const raw=process.argv.filter((x,i)=>i>1&&x!=='--hook');
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
@@ -99,6 +99,64 @@ class CDP{
   constructor(socket){this.s=socket;this.id=0;this.waiting=new Map();socket.addEventListener('message',({data})=>{const x=JSON.parse(data);if(x.id&&this.waiting.has(x.id)){const [ok,err]=this.waiting.get(x.id);this.waiting.delete(x.id);x.error?err(new Error(x.error.message)):ok(x.result);}});}
   send(method,params={}){return new Promise((ok,err)=>{const id=++this.id;const t=setTimeout(()=>{this.waiting.delete(id);err(new Error('Browser command timeout: '+method));},12000);this.waiting.set(id,[x=>{clearTimeout(t);ok(x);},x=>{clearTimeout(t);err(x);}]);this.s.send(JSON.stringify({id,method,params}));});}
 }
+const windowsProfileSweep=String.raw`
+$ErrorActionPreference='Stop'
+$profile=[Regex]::Escape($env:BUTTON_QA_PROFILE_INTERNAL)
+$arg='(?i)(?:^|\s)(?:"--user-data-dir='+$profile+'"|--user-data-dir=(?:"'+$profile+'"|'+$profile+'))(?=\s|$)'
+$filter="Name='chrome.exe' OR Name='chromium.exe' OR Name='msedge.exe'"
+for($attempt=0;$attempt -lt 4;$attempt++){
+  $owned=@(Get-CimInstance Win32_Process -Filter $filter | Where-Object {$_.CommandLine -match $arg})
+  if(!$owned.Count){exit 0}
+  $ownedIds=@($owned|ForEach-Object {$_.ProcessId})
+  foreach($browser in ($owned|Where-Object {$_.ParentProcessId -notin $ownedIds})){
+    & (Join-Path $env:SystemRoot 'System32\taskkill.exe') /PID $browser.ProcessId /T /F 2>$null | Out-Null
+  }
+  Start-Sleep -Milliseconds 250
+}
+if(@(Get-CimInstance Win32_Process -Filter $filter | Where-Object {$_.CommandLine -match $arg}).Count){exit 1}
+`;
+async function shutdown(proc, exited, profile, port, endpoint){
+  const alive=()=>proc?.pid&&proc.exitCode===null&&proc.signalCode===null;
+  const wait=async (promise,ms)=>{
+    let timer;
+    try{await Promise.race([promise,new Promise(resolve=>{timer=setTimeout(resolve,ms);})]);}
+    finally{clearTimeout(timer);}
+  };
+  try{
+    if(/^\d+$/.test(port||'')&&/^\/devtools\/browser\/[\w-]+$/.test(endpoint||'')){
+      let control;
+      try{
+        control=new WebSocket('ws://127.0.0.1:'+port+endpoint);
+        const closed=new Promise(resolve=>{
+          control.addEventListener('close',resolve,{once:true});
+          control.addEventListener('error',resolve,{once:true});
+        });
+        control.addEventListener('open',()=>{
+          try{control.send(JSON.stringify({id:1,method:'Browser.close'}));}catch{}
+        },{once:true});
+        await wait(closed,3500);
+      }catch{}finally{control?.close();}
+      if(alive())await wait(exited,1500);
+    }
+    if(process.platform==='win32'){
+      // Match only the unique profile argument on browser processes, including detached Chrome children.
+      await promisify(execFile)(join(env.SystemRoot||'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe'),
+        ['-NoProfile','-NonInteractive','-Command',windowsProfileSweep],{
+          timeout:12000,windowsHide:true,env:{...env,BUTTON_QA_PROFILE_INTERNAL:profile}});
+    }
+    if(alive()){
+      if(process.platform==='win32'){
+        try{await promisify(execFile)(join(env.SystemRoot||'C:\\Windows','System32','taskkill.exe'),['/PID',String(proc.pid),'/T','/F'],{timeout:6000,windowsHide:true});}
+        catch(e){if(alive())throw e;}
+      }else proc.kill('SIGKILL');
+      if(alive())await wait(exited,2500);
+      if(alive())throw new Error('Isolated browser did not exit');
+    }
+  }finally{
+    await rm(profile,{recursive:true,force:true,maxRetries:8,retryDelay:120});
+  }
+}
+
 async function run(){
   if(!raw.length&&!env.BUTTON_QA_URLS){
     if(hook)return;
@@ -110,14 +168,13 @@ async function run(){
   if(widths.some(x=>!Number.isInteger(x)||x<220||x>3500)||!Number.isFinite(tol)||tol<0||tol>20)throw new Error('Invalid viewport width or tolerance');
   const browser=[env.BUTTON_QA_BROWSER,String.raw`C:\Program Files\Google\Chrome\Application\chrome.exe`,String.raw`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`,'/usr/bin/chromium','/usr/bin/google-chrome','/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(x=>x&&existsSync(x));
   if(!browser)throw new Error('Install Chrome/Chromium/Edge or set BUTTON_QA_BROWSER');
-  const profile=await mkdtemp(join(tmpdir(),'button-qa-'));let proc, socket;
+  const profile=await mkdtemp(join(tmpdir(),'button-qa-'));let proc, socket, port, endpoint, exited;
   try{
-    proc=spawn(browser,['--headless','--disable-gpu','--no-first-run','--no-default-browser-check','--disable-background-networking','--remote-debugging-address=127.0.0.1','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank',...(env.BUTTON_QA_NO_SANDBOX==='1'?['--no-sandbox']:[])],{stdio:'ignore'});
-    proc.on('error',()=>{});
-    let port;
-    for(let i=0;i<100&&!port;i++){try{port=(await readFile(join(profile,'DevToolsActivePort'),'utf8')).split(/\r?\n/)[0];}catch{await delay(80);}}
+    proc=spawn(browser,[...(process.platform==='win32'?['--do-not-de-elevate']:[]),'--headless','--disable-gpu','--no-first-run','--no-default-browser-check','--disable-background-networking','--remote-debugging-address=127.0.0.1','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank',...(env.BUTTON_QA_NO_SANDBOX==='1'?['--no-sandbox']:[])],{stdio:'ignore'});
+    exited=new Promise(resolve=>{proc.once('exit',resolve);proc.once('error',resolve);});
+    for(let i=0;i<100&&!port;i++){try{[port,endpoint]=(await readFile(join(profile,'DevToolsActivePort'),'utf8')).split(/\r?\n/);}catch{await delay(80);}}
     if(!port)throw new Error('Chrome did not start with an isolated debug profile');
-    const tabs=await fetch('http://127.0.0.1:'+port+'/json/list').then(r=>r.json());
+    const tabs=await fetch('http://127.0.0.1:'+port+'/json/list',{signal:AbortSignal.timeout(5000)}).then(r=>r.json());
     const tab=tabs.find(t=>t.type==='page');if(!tab)throw new Error('CDP tab unavailable');
     socket=new WebSocket(tab.webSocketDebuggerUrl); await new Promise((ok,err)=>{socket.addEventListener('open',ok,{once:true});socket.addEventListener('error',()=>err(new Error('CDP socket failed')),{once:true});});
     const cdp=new CDP(socket); const all=[];
@@ -126,7 +183,7 @@ async function run(){
       const nav=await cdp.send('Page.navigate',{url:u.href});if(nav.errorText)throw new Error('Navigation failed: '+nav.errorText);
       const expr=async expression=>(await cdp.send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true}));
       let ready=false;
-      for(let i=0;i<65;i++){try{const v=await expr("document.readyState==='complete' && location.href!=='about:blank'");if(v.result?.value){ready=true;break;}}catch{}await delay(80);}
+      const deadline=Date.now()+8000; for(let i=0;i<65&&Date.now()<deadline;i++){try{const v=await expr("document.readyState==='complete' && location.href!=='about:blank'");if(v.result?.value){ready=true;break;}}catch{}await delay(80);}
       if(!ready)throw new Error('Page did not finish loading: '+u.pathname);
       const response=await expr(`(async()=>{await Promise.race([document.fonts.ready,new Promise(r=>setTimeout(r,1500))]);await new Promise(r=>setTimeout(r,200));return (${inspect.toString()})(${JSON.stringify({selectors:env.BUTTON_QA_SELECTORS?selectors+','+env.BUTTON_QA_SELECTORS:selectors,icons,tol})});})()`);
       if(response.exceptionDetails||!response.result?.value)throw new Error('Browser scan failed; check BUTTON_QA_SELECTORS');
@@ -140,9 +197,7 @@ async function run(){
       else if(!count)console.error('Button alignment QA: no eligible buttons found; not a pass.');
     }else{console.log(JSON.stringify(report,null,2));if(!count)process.exitCode=2;else if(fails.length)process.exitCode=1;}
   }finally{
-    socket?.close();
-    if(proc?.pid&&proc.exitCode===null){proc.kill();await Promise.race([once(proc,'exit').catch(()=>{}),delay(900)]);}
-    await rm(profile,{recursive:true,force:true,maxRetries:3,retryDelay:150}).catch(()=>{});
+    try{await shutdown(proc,exited,profile,port,endpoint);}finally{socket?.close();}
   }
 }
 run().catch(e=>{console.error('Button alignment QA: '+e.message);process.exitCode=hook?0:2;});
