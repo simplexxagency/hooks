@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python hooks/Workflow__review/review_guard.py",
+            "timeout": 8,
+            "statusMessage": "Checking locally reviewed bundles"
+          }
+        ]
+      }
+    ]
+  }
+}
